@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>奶蛙闯进你的照片</title>
+  <meta name="description" content="上传一张照片，奶蛙会自己找地方待着。照片只在你的浏览器里处理。">
+  <meta name="theme-color" content="#1b1a17">
+  <link rel="icon" href="assets/naiwa/front.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>奶蛙闯进你的照片</h1>
+    <p>上传一张照片，奶蛙会自己找地方待着</p>
+  </header>
+
+  <main>
+    <label id="drop" class="drop">
+      <input id="file" type="file" accept="image/*" hidden>
+      <img class="peeker" src="assets/naiwa/look.png" alt="">
+      <span class="drop-title">选一张照片</span>
+      <span class="drop-sub">也可以拖进来，或者直接粘贴</span>
+    </label>
+    <p id="status" class="status" role="status"></p>
+
+    <section id="result" hidden>
+      <div class="stage">
+        <canvas id="out" aria-label="合成后的照片"></canvas>
+        <div id="badge" class="badge" hidden></div>
+      </div>
+      <p class="hint">拖动可以挪奶蛙 · 双指或滚轮缩放</p>
+
+      <div class="actions">
+        <button id="reroll" class="btn primary">🎲 再来一张</button>
+        <button id="save" class="btn accent">保存图片</button>
+      </div>
+
+      <div class="tools">
+        <button id="nextCaption" class="chip">换句话</button>
+        <button id="pose" class="chip">换姿势</button>
+        <button id="flip" class="chip">翻转</button>
+        <label class="chip toggle"><input id="capOn" type="checkbox" checked> 字幕</label>
+        <label class="chip toggle"><input id="filterOn" type="checkbox" checked> 废片滤镜</label>
+        <button id="change" class="chip">换照片</button>
+      </div>
+    </section>
+  </main>
+
+  <footer>照片只在你的浏览器里处理，不会上传到任何地方</footer>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
