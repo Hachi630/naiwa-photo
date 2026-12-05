@@ -1,5 +1,6 @@
 // 看懂照片：物体识别（EfficientDet-Lite0）+ 语义分割（DeepLab v3）
-// 两个模型和运行库都放在本站，在用户浏览器里跑，不调用外部服务。
+// 两个模型和运行库在用户浏览器里跑，不调用任何识别接口。
+// 文件放在本站，同时从 npmmirror / jsDelivr 镜像下载，哪个快用哪个（国内访问 github.io 很慢）。
 
 import { ObjectDetector, ImageSegmenter } from "../vendor/mediapipe/vision_bundle.mjs";
 
@@ -35,60 +36,138 @@ const DET_OF = {
   bus: "bus", bicycle: "bicycle", motorbike: "motorcycle",
 };
 
-// 要下载的三个大文件（size 是解压后的字节数，用来算进度）
+// 要下载的三个大文件。每个都有几个来源同时开始下，谁先下到一定量就用谁、停掉其他的：
+// 国外一般是本站最快，国内 github.io 常常很慢，这时 npmmirror / jsDelivr 会胜出。
+// 下完校验 SHA-256，镜像上的文件跟本站这份不一样就不用。
+const NPMMIRROR = "https://registry.npmmirror.com/@mediapipe/tasks-vision/1.3.0/files/";
+const JSDELIVR = ["https://cdn.jsdelivr.net", "https://gcore.jsdelivr.net"].map(
+  (h) => h + "/gh/Hachi630/naiwa-photo@b73490a/" // 钉死在一个提交上，内容不会变
+);
 const FILES = [
-  { url: BASE + "vendor/mediapipe/wasm/vision_wasm_internal.wasm", size: 14936533 },
-  { url: BASE + "models/efficientdet_lite0.tflite", size: 4602795 },
-  { url: BASE + "models/deeplab_v3.tflite", size: 2780176 },
+  {
+    path: "vendor/mediapipe/wasm/vision_wasm_internal.wasm",
+    mirrors: [NPMMIRROR + "wasm/vision_wasm_internal.wasm"],
+    size: 14936533,
+    sha256: "c17c385bfc0000852dacf350f92c19a0e4bc353c2e17d96a866259bc9f68fe8e",
+  },
+  {
+    path: "models/efficientdet_lite0.tflite",
+    mirrors: JSDELIVR.map((h) => h + "models/efficientdet_lite0.tflite"),
+    size: 4602795,
+    sha256: "0720bf247bd76e6594ea28fa9c6f7c5242be774818997dbbeffc4da460c723bb",
+  },
+  {
+    path: "models/deeplab_v3.tflite",
+    mirrors: JSDELIVR.map((h) => h + "models/deeplab_v3.tflite"),
+    size: 2780176,
+    sha256: "ff36e24d40547fe9e645e2f4e8745d1876d6e38b332d39a82f0bf0f5d1d561b3",
+  },
 ];
 const TOTAL = FILES.reduce((s, f) => s + f.size, 0);
+// 先下到这么多的来源胜出。太小只比得出谁响应快，比不出谁下得快
+const raceBytes = (file) => Math.min(1 << 20, file.size * 0.15);
 
 let loading = null;
-let received = 0;
+const got = new Map(); // 每个文件目前下了多少字节
 const listeners = new Set();
 export let sceneReady = false;
+export let sceneSources = {}; // 每个文件最后用的是哪个来源（调试用）
+
+function progress() {
+  let n = 0;
+  for (const v of got.values()) n += v;
+  return Math.min(1, n / TOTAL);
+}
 
 // 下载进度 0..1；返回取消监听的函数
 export function onSceneProgress(cb) {
   listeners.add(cb);
-  cb(Math.min(1, received / TOTAL));
+  cb(progress());
   return () => listeners.delete(cb);
 }
 
-function report(n) {
-  received += n;
-  const p = Math.min(1, received / TOTAL);
+function setGot(file, n) {
+  got.set(file.path, n);
+  const p = progress();
   for (const cb of listeners) cb(p);
 }
 
-// 自己下载（能显示进度），而不是让 MediaPipe 自己去拿
-async function download(file) {
-  const res = await fetch(file.url);
-  if (!res.ok) throw new Error(`下载失败 ${res.status}: ${file.url}`);
-  if (!res.body || !res.body.getReader) {
-    const buf = new Uint8Array(await res.arrayBuffer());
-    report(buf.length);
-    return buf;
-  }
-  const reader = res.body.getReader();
-  const chunks = [];
-  let len = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    len += value.length;
-    report(value.length);
-  }
+async function sha256(buf) {
+  if (!crypto.subtle) return null; // 非 https 页面拿不到，就不校验
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+  return Array.from(h, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function join(chunks, len) {
   const out = new Uint8Array(len);
   let o = 0;
   for (const c of chunks) { out.set(c, o); o += c.length; }
   return out;
 }
 
+// 几个来源一起下，第一个下够 raceBytes（或下完）的胜出，其余中止
+function race(file, urls) {
+  return new Promise((resolve, reject) => {
+    let winner = null;
+    let failed = 0;
+    const runs = urls.map((url) => ({ url, ctrl: new AbortController(), len: 0 }));
+    const lose = (r, e) => {
+      e.url = r.url;
+      if (winner === r) return reject(e);
+      if (winner) return;
+      if (++failed === runs.length) { e.all = true; reject(e); }
+    };
+    for (const r of runs) {
+      (async () => {
+        const res = await fetch(r.url, { signal: r.ctrl.signal });
+        if (!res.ok) throw new Error(`${res.status} ${r.url}`);
+        const chunks = [];
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          r.len += value.length;
+          if (!winner && r.len >= raceBytes(file)) win(r);
+          if (winner === r) setGot(file, r.len);
+          else setGot(file, Math.max(...runs.map((x) => x.len)));
+        }
+        if (!winner) win(r);
+        if (winner === r) resolve({ url: r.url, buf: join(chunks, r.len) });
+      })().catch((e) => lose(r, e));
+    }
+    function win(r) {
+      winner = r;
+      for (const x of runs) if (x !== r) x.ctrl.abort();
+    }
+  });
+}
+
+async function download(file) {
+  let urls = [BASE + file.path, ...file.mirrors];
+  while (urls.length) {
+    let bad;
+    try {
+      const { url, buf } = await race(file, urls);
+      bad = url;
+      const h = await sha256(buf);
+      if (h && h !== file.sha256) throw new Error("校验不对");
+      sceneSources[file.path] = url;
+      return buf;
+    } catch (e) {
+      console.warn("下载出错，换个来源", e.url || bad, e);
+      if (e.all) break;
+      // 胜出的那个中途断了或校验不对：去掉它，剩下的再比一次
+      urls = urls.filter((u) => u !== (e.url || bad));
+      setGot(file, 0);
+    }
+  }
+  throw new Error("所有来源都下载失败: " + file.path);
+}
+
 export function loadScene() {
   if (!loading) {
-    received = 0;
+    got.clear();
     loading = (async () => {
       const [wasm, det, seg] = await Promise.all(FILES.map(download));
       // wasm 用下载好的那份（blob 地址），不会再下载一遍

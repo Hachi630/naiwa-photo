@@ -8,7 +8,7 @@
 
 上传一张照片，奶蛙会看懂照片里有什么，然后找个地方待着：站在人旁边合影、躲在椅子后面、站在咖啡杯旁边……
 
-纯前端，不调用任何 AI 接口，不用服务器，照片不会离开浏览器。识别用的两个小模型也在浏览器里跑（首次打开要下载约 11MB，之后浏览器会缓存）。
+纯前端，不调用任何 AI 接口，不用服务器，照片不会离开浏览器。识别用的两个小模型也在浏览器里跑（首次打开要下载约 11MB，之后浏览器会缓存）。模型和运行库会同时从本站、npmmirror、jsDelivr 下载，哪个快用哪个，下完校验 SHA-256，所以国内也能比较快地打开。
 
 ### 运行
 
@@ -70,6 +70,10 @@ python -m http.server 8137 --bind 127.0.0.1
 - `vendor/mediapipe/`：MediaPipe Tasks Vision 1.3.0 运行库（Apache-2.0）
 - `models/`：`efficientdet_lite0.tflite`、`deeplab_v3.tflite`（MediaPipe 官方模型）
 
+### 换模型文件时
+
+`scene.js` 里的 `FILES` 写了每个文件的大小和 SHA-256，jsDelivr 地址钉在某个提交上。换了模型要一起更新，否则镜像下的文件会因为校验不对被丢掉（会退回本站，但就没加速了）。
+
 ### 想调效果
 
 - 每种物体怎么摆、奶蛙多大：`place.js` 顶部的 `RULES`
@@ -83,7 +87,7 @@ python -m http.server 8137 --bind 127.0.0.1
 - 分割图精度不高（约 640 像素），细的东西（栏杆、头发、椅子腿）挡得不准。
 - 认错东西时会摆歪，点一下照片就能挪。
 - 目前只有站姿图，没有坐、趴、躺的姿势。
-- 网络慢时（比如在国内访问 github.io）模型可能下载很久：最多等 6 秒就先随机放一只奶蛙，模型下完后点「再来一张」就会按照片摆放。
+- 网络慢时模型可能下载很久：最多等 6 秒就先随机放一只奶蛙，模型下完后点「再来一张」就会按照片摆放。
 
 ---
 
@@ -91,7 +95,7 @@ python -m http.server 8137 --bind 127.0.0.1
 
 Upload a photo and naiwa works out what's in it, then finds somewhere to hang out: posing next to people, hiding behind a chair, standing beside your coffee cup…
 
-Front-end only. No AI APIs, no server, and your photo never leaves the browser. The two small recognition models also run in the browser (about 11MB to download the first time, cached after that).
+Front-end only. No AI APIs, no server, and your photo never leaves the browser. The two small recognition models also run in the browser (about 11MB to download the first time, cached after that). The models and runtime are fetched from this site, npmmirror and jsDelivr at once; the fastest source wins and the file is checked against its SHA-256, so it loads reasonably fast from mainland China too.
 
 ### Run
 
@@ -153,6 +157,10 @@ To deploy, put the whole folder on any static host such as GitHub Pages, Cloudfl
 - `vendor/mediapipe/`: MediaPipe Tasks Vision 1.3.0 runtime (Apache-2.0)
 - `models/`: `efficientdet_lite0.tflite`, `deeplab_v3.tflite` (official MediaPipe models)
 
+### Changing the model files
+
+`FILES` in `scene.js` lists each file's size and SHA-256, and the jsDelivr URLs are pinned to a commit. Update them together when you swap a model, or mirror downloads fail the check (it falls back to this site, just without the speed-up).
+
 ### Tuning
 
 - How each object is used and how big naiwa is: `RULES` at the top of `place.js`
@@ -166,4 +174,4 @@ To deploy, put the whole folder on any static host such as GitHub Pages, Cloudfl
 - The segmentation is coarse (about 640px), so thin things (railings, hair, chair legs) don't occlude accurately.
 - Misrecognised objects lead to odd placements; tap the photo to move naiwa.
 - Only standing sprites so far: no sitting, lying or leaning poses.
-- On slow networks (for example github.io from mainland China) the models can take a while: after 6 seconds naiwa is placed at random, and once the models arrive "again" uses the photo.
+- On slow networks the models can take a while: after 6 seconds naiwa is placed at random, and once the models arrive "again" uses the photo.
