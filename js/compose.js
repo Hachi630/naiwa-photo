@@ -2,6 +2,7 @@
 // 全部在浏览器里完成，不调用任何外部服务。
 
 const MAX_SIDE = 1600; // 输出图最长边
+const PREVIEW_BUDGET = 400000; // 预览时奶蛙图层最多算多少像素
 
 export const SPRITE_NAMES = ["front", "look", "look_right", "side", "side_right", "back", "cross_arms"];
 
@@ -393,47 +394,93 @@ function boxV(src, dst, w, h, r) {
   }
 }
 
-// bg：奶蛙身后那块照片（已经模糊过），wrapR：光晕宽度。边缘会染上一点背景的颜色（light wrap）
-function blurAndGrain(img, sigma, motion, grain, bg, wrapR) {
-  const { width: w, height: h, data: d } = img;
-  const n = w * h;
-  let a = new Float32Array(n * 4), b = new Float32Array(n * 4);
-  for (let i = 0; i < n * 4; i += 4) {
-    const al = d[i + 3] / 255;
-    a[i] = d[i] * al; a[i + 1] = d[i + 1] * al; a[i + 2] = d[i + 2] * al; a[i + 3] = d[i + 3];
-  }
-  const r = Math.round(sigma);
-  if (r >= 1) {
-    for (let p = 0; p < 3; p++) {
-      boxH(a, b, w, h, r); boxV(b, a, w, h, r);
+// 单通道版本（只模糊 alpha，用来算边缘）
+function box1H(src, dst, w, h, r) {
+  const div = 1 / (2 * r + 1);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let sum = 0;
+    for (let x = -r; x <= r; x++) if (x >= 0 && x < w) sum += src[row + x];
+    for (let x = 0; x < w; x++) {
+      dst[row + x] = sum * div;
+      const add = x + r + 1, rem = x - r;
+      if (add < w) sum += src[row + add];
+      if (rem >= 0) sum -= src[row + rem];
     }
   }
-  const mr = Math.round(motion / 2);
-  if (mr >= 1) {
-    boxH(a, b, w, h, mr); [a, b] = [b, a];
+}
+
+function box1V(src, dst, w, h, r) {
+  const div = 1 / (2 * r + 1);
+  for (let x = 0; x < w; x++) {
+    let sum = 0;
+    for (let y = -r; y <= r; y++) if (y >= 0 && y < h) sum += src[y * w + x];
+    for (let y = 0; y < h; y++) {
+      dst[y * w + x] = sum * div;
+      const add = y + r + 1, rem = y - r;
+      if (add < h) sum += src[add * w + x];
+      if (rem >= 0) sum -= src[rem * w + x];
+    }
+  }
+}
+
+// bg：奶蛙身后那块照片的缩略图 {data, w, h}（缩小本身就等于模糊），wrapR：光晕宽度。
+// 边缘会染上一点背景的颜色（light wrap），让奶蛙不像剪贴上去的。
+const NOISE = new Float32Array(65536).map(() => (Math.random() + Math.random() + Math.random() - 1.5) * 1.4);
+
+// 复用的大数组，避免每次重算都重新分配几十 MB
+let bufA = new Float32Array(0), bufB = new Float32Array(0), bufC = new Float32Array(0), bufD = new Float32Array(0);
+function buf(cur, n) { return cur.length >= n ? cur : new Float32Array(n); }
+
+function blurAndGrain(img, sigma, motion, grain, bg, wrapR) {
+  const noiseOff = (Math.random() * 65536) | 0;
+  const { width: w, height: h, data: d } = img;
+  const n = w * h;
+  const r = Math.round(sigma), mr = Math.round(motion / 2);
+  const blurred = r >= 1 || mr >= 1;
+  let a = null;
+  if (blurred) {
+    // 预乘 alpha 再模糊，边缘才不会发黑
+    bufA = buf(bufA, n * 4); bufB = buf(bufB, n * 4);
+    a = bufA; let b = bufB;
+    for (let i = 0; i < n * 4; i += 4) {
+      const al = d[i + 3] / 255;
+      a[i] = d[i] * al; a[i + 1] = d[i + 1] * al; a[i + 2] = d[i + 2] * al; a[i + 3] = d[i + 3];
+    }
+    if (r >= 1) for (let p = 0; p < 3; p++) { boxH(a, b, w, h, r); boxV(b, a, w, h, r); }
+    if (mr >= 1) { boxH(a, b, w, h, mr); [a, b] = [b, a]; }
   }
   // 边缘程度：alpha 再模糊一次，越靠近边缘越小
   let inner = null;
   const wr = Math.round(wrapR || 0);
   if (bg && wr >= 1) {
-    const al = new Float32Array(n * 4), tmp = new Float32Array(n * 4);
-    for (let i = 0; i < n; i++) al[i * 4 + 3] = a[i * 4 + 3] / 255;
-    for (let p = 0; p < 2; p++) { boxH(al, tmp, w, h, wr); boxV(tmp, al, w, h, wr); }
+    bufC = buf(bufC, n); bufD = buf(bufD, n);
+    const al = bufC, tmp = bufD;
+    if (blurred) for (let i = 0; i < n; i++) al[i] = a[i * 4 + 3] / 255;
+    else for (let i = 0; i < n; i++) al[i] = d[i * 4 + 3] / 255;
+    for (let p = 0; p < 2; p++) { box1H(al, tmp, w, h, wr); box1V(tmp, al, w, h, wr); }
     inner = al;
   }
-  const bd = bg ? bg.data : null;
-  for (let i = 0; i < n * 4; i += 4) {
-    const al = a[i + 3];
-    if (al < 0.5) { d[i + 3] = 0; continue; }
-    const k = 255 / al;
-    let R = a[i] * k, G = a[i + 1] * k, B = a[i + 2] * k;
-    if (inner) {
-      const e = Math.max(0, 1 - inner[i + 3]) * 0.75; // 0 在里面，越到边越大
-      R += (bd[i] - R) * e; G += (bd[i + 1] - G) * e; B += (bd[i + 2] - B) * e;
+  const sx = bg ? bg.w / w : 0, sy = bg ? bg.h / h : 0;
+  for (let y = 0, i = 0; y < h; y++) {
+    for (let x = 0; x < w; x++, i += 4) {
+      const al = blurred ? a[i + 3] : d[i + 3];
+      if (al < 0.5) { d[i + 3] = 0; continue; }
+      let R, G, B;
+      if (blurred) { const k = 255 / al; R = a[i] * k; G = a[i + 1] * k; B = a[i + 2] * k; }
+      else { R = d[i]; G = d[i + 1]; B = d[i + 2]; }
+      if (inner) {
+        const e = (1 - inner[i >> 2]) * 0.75; // 0 在里面，越到边越大
+        if (e > 0.01) {
+          // 只有边缘的像素才去取背景色
+          const j = (Math.min(bg.h - 1, (y * sy) | 0) * bg.w + Math.min(bg.w - 1, (x * sx) | 0)) * 4;
+          R += (bg.data[j] - R) * e; G += (bg.data[j + 1] - G) * e; B += (bg.data[j + 2] - B) * e;
+        }
+      }
+      // 单色噪点，模拟手机传感器（查表，比每个像素调三次 Math.random 快）
+      const nz = grain ? NOISE[((i >> 2) + noiseOff) & 65535] * grain : 0;
+      d[i] = R + nz; d[i + 1] = G + nz; d[i + 2] = B + nz; d[i + 3] = al;
     }
-    // 单色噪点，模拟手机传感器
-    const nz = grain ? (Math.random() + Math.random() + Math.random() - 1.5) * grain * 1.4 : 0;
-    d[i] = R + nz; d[i + 1] = G + nz; d[i + 2] = B + nz; d[i + 3] = al;
   }
 }
 
@@ -558,6 +605,7 @@ export class Composer {
     this.userMask = null; // 用户涂的遮挡
     this.userCut = null;
     this.opts = { caption: "", showCaption: true, tag: "奶蛙的日常废片", filter: true };
+    this.interacting = false; // 正在拖动或缩放
   }
 
   setPhoto(img) {
@@ -692,11 +740,15 @@ export class Composer {
     const bw = w * cos + h * sin, bh = w * sin + h * cos;
     let x0 = Math.floor(st.cx - bw / 2 - pad), y0 = Math.floor(st.cy - bh / 2 - pad);
     let x1 = Math.ceil(st.cx + bw / 2 + pad), y1 = Math.ceil(st.cy + bh / 2 + pad);
-    x0 = Math.max(x0, -pad); y0 = Math.max(y0, -pad);
-    x1 = Math.min(x1, an.W + pad); y1 = Math.min(y1, an.H + pad);
+    // 只裁掉离画面很远的部分；留一圈余量，拖动时直接挪这张图也不会露出缺口
+    const mx = an.W * 0.25, my = an.H * 0.25;
+    x0 = Math.max(x0, -mx); y0 = Math.max(y0, -my);
+    x1 = Math.min(x1, an.W + mx); y1 = Math.min(y1, an.H + my);
     if (x1 <= x0 || y1 <= y0) return null;
     // 糊得厉害时用半分辨率算，快很多，看不出区别
-    const ls = st.blur + st.motion / 4 > 10 ? 0.5 : 1;
+    let ls = st.blur + st.motion / 4 > 10 ? 0.5 : 1;
+    // 屏幕预览限制像素数（手机屏幕本来也显示不了更多细节）；保存图片时才按原尺寸算
+    if (!this.finalQuality) ls = Math.min(ls, Math.sqrt(PREVIEW_BUDGET / ((x1 - x0) * (y1 - y0))));
     const lw = Math.round((x1 - x0) * ls), lh = Math.round((y1 - y0) * ls);
     const c = makeCanvas(lw, lh);
     const lctx = c.getContext("2d", { willReadFrequently: true });
@@ -711,18 +763,14 @@ export class Composer {
     const grain = an.noise * 0.9 * (this.opts.filter ? 0.7 : 1);
     // 身后那块照片，缩小再放大当作模糊，用来给边缘染色
     const tiny = makeCanvas(Math.max(2, lw / 12), Math.max(2, lh / 12));
-    const tctx = tiny.getContext("2d");
+    const tctx = tiny.getContext("2d", { willReadFrequently: true });
     tctx.imageSmoothingQuality = "high";
     tctx.drawImage(this.photo, x0, y0, x1 - x0, y1 - y0, 0, 0, tiny.width, tiny.height);
-    const bgc = makeCanvas(lw, lh);
-    const bgctx = bgc.getContext("2d", { willReadFrequently: true });
-    bgctx.imageSmoothingQuality = "high";
-    bgctx.drawImage(tiny, 0, 0, lw, lh);
-    const bg = bgctx.getImageData(0, 0, lw, lh);
+    const bg = { data: tctx.getImageData(0, 0, tiny.width, tiny.height).data, w: tiny.width, h: tiny.height };
     const wrapR = this.rare && this.rare.ghost ? 0 : Math.max(1.5, w * 0.025) * ls;
     blurAndGrain(img, st.blur * ls, st.motion * ls, grain, bg, wrapR);
     lctx.putImageData(img, 0, 0);
-    return { canvas: c, x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    return { canvas: c, x: x0, y: y0, w: x1 - x0, h: y1 - y0, cx: st.cx, cy: st.cy, sh: st.h };
   }
 
   drawShadow() {
@@ -753,12 +801,23 @@ export class Composer {
     ctx.restore();
   }
 
+  // 保存用：按原尺寸重算一次
+  renderFinal() {
+    this.finalQuality = true;
+    this.render();
+    this.finalQuality = false;
+  }
+
   render() {
     if (!this.photo) return;
     const { ctx, an, st } = this;
-    const key = JSON.stringify([st.sprite, st.cx, st.cy, st.h, st.rot, st.flip, st.blur, st.motion, this.grade, this.opts.filter]);
-    if (key !== this.layerKey) {
+    const shapeKey = JSON.stringify([st.sprite, st.rot, st.flip, st.blur, st.motion, this.grade, this.opts.filter, this.rare && this.rare.id, !!this.finalQuality]);
+    const key = JSON.stringify([shapeKey, st.cx, st.cy, st.h]);
+    // 拖动、缩放的时候：不重算，直接把上一张算好的奶蛙挪过去、放大缩小（松手后再精细重算）
+    const reuse = this.interacting && this.layer && this.layer.shapeKey === shapeKey;
+    if (!reuse && key !== this.layerKey) {
       this.layer = this.buildLayer();
+      if (this.layer) this.layer.shapeKey = shapeKey;
       this.layerKey = key;
     }
     ctx.save();
@@ -768,7 +827,8 @@ export class Composer {
     this.drawShadow();
     if (this.layer) {
       ctx.globalAlpha = this.rare && this.rare.ghost ? 0.55 : 1;
-      ctx.drawImage(this.layer.canvas, this.layer.x, this.layer.y, this.layer.w, this.layer.h);
+      const L = this.layer, k = st.h / L.sh;
+      ctx.drawImage(L.canvas, st.cx + (L.x - L.cx) * k, st.cy + (L.y - L.cy) * k, L.w * k, L.h * k);
       ctx.globalAlpha = 1;
     }
     // 挡在奶蛙前面的东西，原样盖回去

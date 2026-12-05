@@ -186,7 +186,7 @@ els.clearPaint.addEventListener("click", () => { composer.clearUserMask(); rende
 els.save.addEventListener("click", async () => {
   const preview = composer.opts.paintPreview;
   composer.opts.paintPreview = false;
-  composer.render();
+  composer.renderFinal(); // 保存的图按原尺寸精细重算
   const blob = await new Promise((ok) => els.canvas.toBlob(ok, "image/jpeg", 0.92));
   composer.opts.paintPreview = preview;
   render();
@@ -212,8 +212,12 @@ let gesture = null; // 这次按下的起点，用来区分"点一下"和"拖动
 
 function toImage(e) {
   const r = els.canvas.getBoundingClientRect();
-  const k = els.canvas.width / r.width;
-  return { x: (e.clientX - r.left) * k, y: (e.clientY - r.top) * k, k };
+  // 画布是 object-fit: contain，长图会有黑边，要按真正显示图片的那块区域来换算
+  const cw = els.canvas.width, ch = els.canvas.height;
+  const s = Math.min(r.width / cw, r.height / ch);
+  const ox = (r.width - cw * s) / 2, oy = (r.height - ch * s) / 2;
+  const k = 1 / s;
+  return { x: (e.clientX - r.left - ox) * k, y: (e.clientY - r.top - oy) * k, k };
 }
 
 function scaleBy(f) {
@@ -247,24 +251,37 @@ function brushTo(p, from) {
 }
 
 els.canvas.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
   els.canvas.setPointerCapture(e.pointerId);
   const p = toImage(e);
   pointers.set(e.pointerId, p);
-  if (pointers.size === 1) gesture = { x: p.x, y: p.y, k: p.k, t: performance.now(), moved: false };
+  if (pointers.size === 1) {
+    gesture = { x: p.x, y: p.y, k: p.k, t: performance.now(), moved: false };
+    if (mode === "move") composer.interacting = true;
+  }
   if (pointers.size === 2) {
-    gesture = null;
+    if (gesture) gesture.moved = true; // 两个手指就不是"点一下"了
     const [a, b] = [...pointers.values()];
-    pinchStart = { d: Math.hypot(a.x - b.x, a.y - b.y), h: composer.st.h };
+    pinchStart = { d: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), h: composer.st.h };
+    composer.interacting = true;
   }
   if (mode === "paint" && pointers.size === 1) brushTo(p, p);
 });
+
+function moveBy(dx, dy) {
+  const st = composer.st;
+  st.cx += dx;
+  st.cy += dy;
+  if (canPerspective(st)) perspectiveResize(st, composer.an); // 往下拖变大，往上拖变小
+  st.behind = [];
+  updateOcc();
+}
 
 els.canvas.addEventListener("pointermove", (e) => {
   if (!pointers.has(e.pointerId)) return;
   const p = toImage(e);
   const prev = pointers.get(e.pointerId);
   pointers.set(e.pointerId, p);
-  if (gesture && Math.hypot(p.x - gesture.x, p.y - gesture.y) > 8 * gesture.k) gesture.moved = true;
   if (pointers.size === 2 && pinchStart) {
     const [a, b] = [...pointers.values()];
     const d = Math.hypot(a.x - b.x, a.y - b.y);
@@ -274,13 +291,15 @@ els.canvas.addEventListener("pointermove", (e) => {
   }
   if (pointers.size !== 1) return;
   if (mode === "paint") { brushTo(p, prev); return; }
-  if (!gesture || !gesture.moved) return;
-  const st = composer.st;
-  st.cx += p.x - prev.x;
-  st.cy += p.y - prev.y;
-  if (canPerspective(st)) perspectiveResize(st, composer.an); // 往下拖变大，往上拖变小
-  st.behind = [];
-  updateOcc();
+  if (!gesture) return;
+  if (!gesture.moved) {
+    // 手指动了 4 个屏幕像素以上才算拖动（不然算"点一下"）；一旦算拖动，从按下的位置开始跟手
+    if (Math.hypot(p.x - gesture.x, p.y - gesture.y) < 4 * gesture.k) return;
+    gesture.moved = true;
+    moveBy(p.x - gesture.x, p.y - gesture.y);
+  } else {
+    moveBy(p.x - prev.x, p.y - prev.y);
+  }
   render();
 });
 
@@ -289,6 +308,12 @@ function endPointer(e) {
   const p = pointers.get(e.pointerId);
   pointers.delete(e.pointerId);
   if (pointers.size < 2) pinchStart = null;
+  if (pointers.size === 1) {
+    // 缩放完抬起一个手指，剩下那个手指接着拖
+    const [q] = [...pointers.values()];
+    gesture = { x: q.x, y: q.y, k: q.k, t: 0, moved: true };
+    return;
+  }
   if (pointers.size > 0) return;
   if (mode === "move" && gesture && !gesture.moved && performance.now() - gesture.t < 500 && e.type === "pointerup") {
     placeAt(composer.st, composer.an, sprites, p.x, p.y);
@@ -296,6 +321,7 @@ function endPointer(e) {
     updateOcc();
   }
   gesture = null;
+  composer.interacting = false;
   composer.regrade();
   render();
 }
@@ -305,10 +331,11 @@ els.canvas.addEventListener("pointercancel", endPointer);
 let wheelTimer = 0;
 els.canvas.addEventListener("wheel", (e) => {
   e.preventDefault();
+  composer.interacting = true;
   scaleBy(Math.exp(-e.deltaY * 0.0015));
   render();
   clearTimeout(wheelTimer);
-  wheelTimer = setTimeout(() => { composer.regrade(); render(); }, 200);
+  wheelTimer = setTimeout(() => { composer.interacting = false; composer.regrade(); render(); }, 200);
 }, { passive: false });
 
 setMode("move");
