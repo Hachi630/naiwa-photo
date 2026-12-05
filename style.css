@@ -138,26 +138,22 @@ main {
 #out:active { cursor: grabbing; }
 
 .badge {
-  position: absolute;
-  left: 50%;
-  bottom: 14px;
-  transform: translateX(-50%);
-  padding: 8px 14px;
+  margin: 10px auto 0;
+  width: fit-content;
+  padding: 7px 14px;
   border-radius: 999px;
-  background: rgba(20, 18, 12, 0.82);
+  background: #2c2814;
   color: var(--yellow);
   font-size: 14px;
   line-height: 1.3;
-  white-space: nowrap;
-  pointer-events: none;
   animation: pop 0.4s ease;
 }
 
 .badge[hidden] { display: none; }
 
 @keyframes pop {
-  from { transform: translate(-50%, 8px); opacity: 0; }
-  to { transform: translate(-50%, 0); opacity: 1; }
+  from { transform: translateY(6px); opacity: 0; }
+  to { transform: none; opacity: 1; }
 }
 
 .hint {
@@ -213,6 +209,7 @@ main {
 }
 
 .chip:hover { border-color: var(--muted); }
+.chip.on { background: var(--yellow); border-color: var(--yellow); color: #2a2206; font-weight: 700; }
 .chip:disabled { opacity: 0.4; cursor: default; }
 .chip input { accent-color: var(--yellow); margin: 0; }
 

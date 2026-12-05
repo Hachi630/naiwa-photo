@@ -1,5 +1,9 @@
-import { loadSprites, Composer, nextPose, canChangePose } from "./compose.js";
+import { loadSprites, Composer, nextPose, canChangePose, rollRare } from "./compose.js";
 import { pickCaption } from "./captions.js";
+import { loadScene, analyseScene } from "./scene.js";
+import {
+  buildCandidates, shuffleWeighted, occludersFor, perspectiveResize, canPerspective, resetHorizon, placeAt, visibility,
+} from "./place.js";
 
 const $ = (s) => document.querySelector(s);
 const els = {
@@ -8,11 +12,14 @@ const els = {
   result: $("#result"),
   canvas: $("#out"),
   badge: $("#badge"),
+  hint: $("#hint"),
   reroll: $("#reroll"),
   save: $("#save"),
   nextCaption: $("#nextCaption"),
   pose: $("#pose"),
   flip: $("#flip"),
+  paint: $("#paint"),
+  clearPaint: $("#clearPaint"),
   capOn: $("#capOn"),
   filterOn: $("#filterOn"),
   change: $("#change"),
@@ -20,9 +27,19 @@ const els = {
 };
 
 let composer = null;
-const ready = loadSprites("assets/naiwa").then((sprites) => {
-  composer = new Composer(els.canvas, sprites);
+let sprites = null;
+const ready = loadSprites("assets/naiwa").then((s) => {
+  sprites = s;
+  composer = new Composer(els.canvas, s);
 });
+
+// 页面空下来就先把识别模型加载好，用户选完照片时多半已经好了
+const idle = window.requestIdleCallback || ((f) => setTimeout(f, 300));
+idle(() => loadScene().catch(() => {}));
+
+let candidates = [];
+let queue = [];
+let mode = "move"; // move：拖动 / 点一下放置；paint：涂遮挡
 
 // ---------- 渲染（合并到下一帧）----------
 let pending = false;
@@ -35,6 +52,10 @@ function render() {
   });
 }
 
+function updateOcc() {
+  composer.st.occ = occludersFor(composer.scene, composer.st, sprites);
+}
+
 function showBadge() {
   const { rare, st } = composer;
   let text = "";
@@ -44,9 +65,29 @@ function showBadge() {
   els.badge.hidden = !text;
 }
 
+function newCaption() {
+  const { st, an, opts } = composer;
+  opts.caption = pickCaption(st.shot === "object" ? "stand" : st.shot, an.dark, opts.caption, st.anchor);
+}
+
 function newRoll() {
-  composer.roll();
-  composer.opts.caption = pickCaption(composer.st.shot, composer.an.dark, composer.opts.caption);
+  // 头被挡住、或者整个跑到画面外的摆法跳过，最多试 8 次
+  let st = null;
+  for (let tries = 0; tries < 8; tries++) {
+    if (!queue.length) queue = shuffleWeighted(candidates);
+    const cand = queue.shift().make();
+    const occ = occludersFor(composer.scene, cand, sprites);
+    const vis = visibility(composer.scene, cand, sprites, occ);
+    st = cand;
+    const bigEnough = cand.shot === "tiny" || cand.h > composer.an.H * 0.14;
+    if (vis.head > 0.75 && vis.body > 0.25 && bigEnough) break;
+  }
+  composer.st = st;
+  composer.rare = rollRare();
+  if (Math.random() < 0.25 && composer.st.shot !== "peek" && composer.st.shot !== "passby" && composer.st.shot !== "object") composer.st.flip = true;
+  composer.regrade();
+  updateOcc();
+  newCaption();
   els.pose.disabled = !canChangePose(composer.st);
   showBadge();
   render();
@@ -61,23 +102,37 @@ async function openFile(file) {
   els.status.textContent = "奶蛙正在赶来……";
   await ready;
   const url = URL.createObjectURL(file);
+  let img;
   try {
-    const img = await new Promise((ok, fail) => {
+    img = await new Promise((ok, fail) => {
       const im = new Image();
       im.onload = () => ok(im);
       im.onerror = () => fail(new Error("decode"));
       im.src = url;
     });
-    composer.setPhoto(img);
-    els.drop.hidden = true;
-    els.result.hidden = false;
-    els.status.textContent = "";
-    newRoll();
   } catch {
     els.status.textContent = "这张图打不开，换一张试试（iPhone 的 HEIC 可以先截个图）";
-  } finally {
     URL.revokeObjectURL(url);
+    return;
   }
+  URL.revokeObjectURL(url);
+  composer.setPhoto(img);
+  setMode("move");
+
+  els.status.textContent = "奶蛙正在看你的照片……";
+  let scene = null;
+  try {
+    scene = await analyseScene(composer.photo);
+  } catch (e) {
+    console.warn("识别失败，改用随机摆放", e);
+  }
+  composer.setScene(scene);
+  candidates = buildCandidates(scene, composer.an, sprites);
+  queue = [];
+  els.drop.hidden = true;
+  els.result.hidden = false;
+  els.status.textContent = "";
+  newRoll();
 }
 
 els.file.addEventListener("change", () => {
@@ -85,15 +140,13 @@ els.file.addEventListener("change", () => {
   els.file.value = "";
 });
 
-for (const t of [document.body]) {
-  t.addEventListener("dragover", (e) => { e.preventDefault(); els.drop.classList.add("over"); });
-  t.addEventListener("dragleave", () => els.drop.classList.remove("over"));
-  t.addEventListener("drop", (e) => {
-    e.preventDefault();
-    els.drop.classList.remove("over");
-    openFile(e.dataTransfer.files[0]);
-  });
-}
+document.body.addEventListener("dragover", (e) => { e.preventDefault(); els.drop.classList.add("over"); });
+document.body.addEventListener("dragleave", () => els.drop.classList.remove("over"));
+document.body.addEventListener("drop", (e) => {
+  e.preventDefault();
+  els.drop.classList.remove("over");
+  openFile(e.dataTransfer.files[0]);
+});
 document.addEventListener("paste", (e) => {
   const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith("image/"));
   if (item) openFile(item.getAsFile());
@@ -102,12 +155,12 @@ document.addEventListener("paste", (e) => {
 // ---------- 按钮 ----------
 els.reroll.addEventListener("click", newRoll);
 els.nextCaption.addEventListener("click", () => {
-  composer.opts.caption = pickCaption(composer.st.shot, composer.an.dark, composer.opts.caption);
+  newCaption();
   composer.opts.showCaption = els.capOn.checked = true;
   render();
 });
 els.pose.addEventListener("click", () => {
-  if (nextPose(composer.st)) { composer.regrade(); render(); }
+  if (nextPose(composer.st)) { composer.regrade(); updateOcc(); render(); }
 });
 els.flip.addEventListener("click", () => {
   composer.st.flip = !composer.st.flip;
@@ -118,8 +171,25 @@ els.capOn.addEventListener("change", () => { composer.opts.showCaption = els.cap
 els.filterOn.addEventListener("change", () => { composer.opts.filter = els.filterOn.checked; render(); });
 els.change.addEventListener("click", () => els.file.click());
 
+function setMode(m) {
+  mode = m;
+  els.paint.classList.toggle("on", m === "paint");
+  els.paint.textContent = m === "paint" ? "✓ 涂好了" : "🖌 涂遮挡";
+  els.hint.textContent = m === "paint"
+    ? "在要挡住奶蛙的东西上涂一涂（比如桌子边、被子）"
+    : "点一下照片，奶蛙就站过去 · 拖动挪位置 · 双指或滚轮缩放";
+  if (composer) { composer.opts.paintPreview = m === "paint"; render(); }
+}
+els.paint.addEventListener("click", () => setMode(mode === "paint" ? "move" : "paint"));
+els.clearPaint.addEventListener("click", () => { composer.clearUserMask(); render(); });
+
 els.save.addEventListener("click", async () => {
+  const preview = composer.opts.paintPreview;
+  composer.opts.paintPreview = false;
+  composer.render();
   const blob = await new Promise((ok) => els.canvas.toBlob(ok, "image/jpeg", 0.92));
+  composer.opts.paintPreview = preview;
+  render();
   const d = new Date();
   const pad = (n) => String(n).padStart(2, "0");
   const name = `naiwa-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.jpg`;
@@ -135,31 +205,58 @@ els.save.addEventListener("click", async () => {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 });
 
-// ---------- 拖动 / 缩放奶蛙 ----------
+// ---------- 拖动 / 点一下 / 缩放 / 涂抹 ----------
 const pointers = new Map();
 let pinchStart = null;
+let gesture = null; // 这次按下的起点，用来区分"点一下"和"拖动"
 
 function toImage(e) {
   const r = els.canvas.getBoundingClientRect();
   const k = els.canvas.width / r.width;
-  return { x: (e.clientX - r.left) * k, y: (e.clientY - r.top) * k };
+  return { x: (e.clientX - r.left) * k, y: (e.clientY - r.top) * k, k };
 }
 
 function scaleBy(f) {
   const st = composer.st;
   const foot = st.cy + st.h / 2;
-  const nh = Math.min(Math.max(st.h * f, composer.an.H * 0.04), composer.an.H * 4);
+  const nh = Math.min(Math.max(st.h * f, composer.an.H * 0.03), composer.an.H * 4);
   st.cy = foot - nh / 2; // 缩放时脚的位置不动
   st.h = nh;
+  resetHorizon(st);
+  updateOcc();
+}
+
+function brushTo(p, from) {
+  const mask = composer.ensureUserMask();
+  const c = mask.getContext("2d");
+  const r = Math.min(composer.an.W, composer.an.H) * 0.035;
+  c.save();
+  c.lineCap = "round";
+  c.lineJoin = "round";
+  c.lineWidth = r * 2;
+  c.strokeStyle = "#000";
+  c.shadowColor = "#000";
+  c.shadowBlur = r * 0.5;
+  c.beginPath();
+  c.moveTo(from.x, from.y);
+  c.lineTo(p.x + 0.01, p.y);
+  c.stroke();
+  c.restore();
+  composer.updateUserCut();
+  render();
 }
 
 els.canvas.addEventListener("pointerdown", (e) => {
   els.canvas.setPointerCapture(e.pointerId);
-  pointers.set(e.pointerId, toImage(e));
+  const p = toImage(e);
+  pointers.set(e.pointerId, p);
+  if (pointers.size === 1) gesture = { x: p.x, y: p.y, k: p.k, t: performance.now(), moved: false };
   if (pointers.size === 2) {
+    gesture = null;
     const [a, b] = [...pointers.values()];
     pinchStart = { d: Math.hypot(a.x - b.x, a.y - b.y), h: composer.st.h };
   }
+  if (mode === "paint" && pointers.size === 1) brushTo(p, p);
 });
 
 els.canvas.addEventListener("pointermove", (e) => {
@@ -167,21 +264,40 @@ els.canvas.addEventListener("pointermove", (e) => {
   const p = toImage(e);
   const prev = pointers.get(e.pointerId);
   pointers.set(e.pointerId, p);
-  if (pointers.size === 1) {
-    composer.st.cx += p.x - prev.x;
-    composer.st.cy += p.y - prev.y;
-  } else if (pointers.size === 2 && pinchStart) {
+  if (gesture && Math.hypot(p.x - gesture.x, p.y - gesture.y) > 8 * gesture.k) gesture.moved = true;
+  if (pointers.size === 2 && pinchStart) {
     const [a, b] = [...pointers.values()];
     const d = Math.hypot(a.x - b.x, a.y - b.y);
     scaleBy((pinchStart.h * d) / pinchStart.d / composer.st.h);
+    render();
+    return;
   }
+  if (pointers.size !== 1) return;
+  if (mode === "paint") { brushTo(p, prev); return; }
+  if (!gesture || !gesture.moved) return;
+  const st = composer.st;
+  st.cx += p.x - prev.x;
+  st.cy += p.y - prev.y;
+  if (canPerspective(st)) perspectiveResize(st, composer.an); // 往下拖变大，往上拖变小
+  st.behind = [];
+  updateOcc();
   render();
 });
 
 function endPointer(e) {
-  if (!pointers.delete(e.pointerId)) return;
+  if (!pointers.has(e.pointerId)) return;
+  const p = pointers.get(e.pointerId);
+  pointers.delete(e.pointerId);
   if (pointers.size < 2) pinchStart = null;
-  if (pointers.size === 0) { composer.regrade(); render(); }
+  if (pointers.size > 0) return;
+  if (mode === "move" && gesture && !gesture.moved && performance.now() - gesture.t < 500 && e.type === "pointerup") {
+    placeAt(composer.st, composer.an, sprites, p.x, p.y);
+    els.pose.disabled = !canChangePose(composer.st);
+    updateOcc();
+  }
+  gesture = null;
+  composer.regrade();
+  render();
 }
 els.canvas.addEventListener("pointerup", endPointer);
 els.canvas.addEventListener("pointercancel", endPointer);
@@ -195,5 +311,7 @@ els.canvas.addEventListener("wheel", (e) => {
   wheelTimer = setTimeout(() => { composer.regrade(); render(); }, 200);
 }, { passive: false });
 
+setMode("move");
+
 // 调试和测试用
-window.naiwa = { openFile, get composer() { return composer; }, ready };
+window.naiwa = { openFile, get composer() { return composer; }, get candidates() { return candidates; }, ready, newRoll };

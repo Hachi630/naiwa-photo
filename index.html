@@ -27,9 +27,9 @@
     <section id="result" hidden>
       <div class="stage">
         <canvas id="out" aria-label="合成后的照片"></canvas>
-        <div id="badge" class="badge" hidden></div>
       </div>
-      <p class="hint">拖动可以挪奶蛙 · 双指或滚轮缩放</p>
+      <div id="badge" class="badge" hidden></div>
+      <p id="hint" class="hint"></p>
 
       <div class="actions">
         <button id="reroll" class="btn primary">🎲 再来一张</button>
@@ -40,6 +40,8 @@
         <button id="nextCaption" class="chip">换句话</button>
         <button id="pose" class="chip">换姿势</button>
         <button id="flip" class="chip">翻转</button>
+        <button id="paint" class="chip">🖌 涂遮挡</button>
+        <button id="clearPaint" class="chip">清除涂抹</button>
         <label class="chip toggle"><input id="capOn" type="checkbox" checked> 字幕</label>
         <label class="chip toggle"><input id="filterOn" type="checkbox" checked> 废片滤镜</label>
         <button id="change" class="chip">换照片</button>

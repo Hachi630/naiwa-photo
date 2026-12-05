@@ -99,7 +99,32 @@ export const CAPTIONS = {
   ],
 };
 
-export function pickCaption(shot, dark, avoid) {
+// 和照片里的东西有关的句子（place.js 里的 cap）
+export const OBJECT_CAPTIONS = {
+  person: ["今天和朋友出来玩了", "合个影吧", "你好，我是你的新朋友", "他不知道我在后面", "我们看起来很熟吧", "跟着你走了一路了"],
+  selfie: ["合照一张，不许删", "我们两个都很上镜", "自拍怎么能少了我", "这张你发朋友圈吧", "笑一个，我已经笑了"],
+  table: ["今天吃什么", "我就看看，不吃", "这桌菜有我一份吗", "开会中，请勿打扰", "饭点到了，我准时出现"],
+  couch: ["沙发是我的了", "躺平第一天", "这里好软，不想走了", "我就坐一会儿，三个小时左右"],
+  bed: ["你的床现在归我了", "再睡五分钟", "起床是不可能起床的", "被窝外面太冷了"],
+  chair: ["这个位置有人吗", "坐一下，不收钱吧", "等你很久了"],
+  bench: ["在这儿等一班不会来的车", "坐一会儿再走", "公园长椅，最适合发呆"],
+  car: ["可以载我一程吗", "这车不是我的，我只是靠一下", "堵车了，我下来走走"],
+  bike: ["我也想骑，但腿太短", "今天不骑车，推着走"],
+  plant: ["我和这盆植物一样，每天晒晒太阳就够了", "我负责给它浇水", "光合作用中"],
+  pet: ["新朋友，你好", "它好像不太想理我", "我们是一伙的", "猫猫狗狗和奶蛙，三缺一"],
+  cup: ["这杯是我的吗", "我就喝一口", "续杯，谢谢", "咖啡续命中"],
+  bowl: ["给我留一口", "这碗看起来很好吃", "吃饱了才有力气发呆"],
+  screen: ["你又在摸鱼", "让我也看看", "这个视频好好笑", "加班到几点了"],
+  book: ["看不懂，但我在看", "读书使我快乐（假的）"],
+  teddy: ["我们是同类吧", "它比我软一点"],
+};
+
+export function pickCaption(shot, dark, avoid, anchor) {
+  const obj = anchor && OBJECT_CAPTIONS[anchor];
+  if (obj && Math.random() < 0.75) {
+    const choices = obj.filter((s) => s !== avoid);
+    if (choices.length) return choices[Math.floor(Math.random() * choices.length)];
+  }
   const pool = [...CAPTIONS.any, ...(CAPTIONS[shot] || []), ...(CAPTIONS[shot] || [])];
   if (dark) pool.push(...CAPTIONS.night, ...CAPTIONS.night);
   const choices = pool.filter((s) => s !== avoid);

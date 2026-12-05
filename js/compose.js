@@ -32,6 +32,7 @@ const POSES = {
   passbyL: ["side_right", "look_right"],
   passbyR: ["side", "look"],
   closeup: ["front"],
+  object: ["front", "look", "look_right", "cross_arms", "side", "side_right", "back"],
 };
 
 const rand = (a, b) => a + Math.random() * (b - a);
@@ -269,7 +270,8 @@ export function gradeParams(an, st, spr, rare) {
   const avg = [0, 1, 2].map((k) => 0.5 * loc.rgb[k] + 0.5 * an.rgb[k]);
   const mAvg = Math.max(1e-3, (avg[0] + avg[1] + avg[2]) / 3);
   let tint = avg.map((c) => clamp(1 + (c / mAvg - 1) * 0.6, 0.65, 1.35));
-  let sat = (0.72 + 0.28 * clamp(target / 0.4, 0, 1)) * clamp(0.8 + an.sat * 1.1, 0.8, 1.08);
+  // 照片颜色越淡，奶蛙也跟着淡一点
+  let sat = (0.72 + 0.28 * clamp(target / 0.4, 0, 1)) * clamp(0.58 + an.sat * 1.2, 0.62, 1.0);
   const con = clamp(0.8 + (an.std - 0.18) * 1.4, 0.72, 1.08);
   const lift = avg.map((c) => (c / mAvg) * an.p2 * 0.5);
   const dir = (st.flip ? -an.dir : an.dir) * 0.3;
@@ -391,7 +393,8 @@ function boxV(src, dst, w, h, r) {
   }
 }
 
-function blurAndGrain(img, sigma, motion, grain) {
+// bg：奶蛙身后那块照片（已经模糊过），wrapR：光晕宽度。边缘会染上一点背景的颜色（light wrap）
+function blurAndGrain(img, sigma, motion, grain, bg, wrapR) {
   const { width: w, height: h, data: d } = img;
   const n = w * h;
   let a = new Float32Array(n * 4), b = new Float32Array(n * 4);
@@ -409,13 +412,28 @@ function blurAndGrain(img, sigma, motion, grain) {
   if (mr >= 1) {
     boxH(a, b, w, h, mr); [a, b] = [b, a];
   }
+  // 边缘程度：alpha 再模糊一次，越靠近边缘越小
+  let inner = null;
+  const wr = Math.round(wrapR || 0);
+  if (bg && wr >= 1) {
+    const al = new Float32Array(n * 4), tmp = new Float32Array(n * 4);
+    for (let i = 0; i < n; i++) al[i * 4 + 3] = a[i * 4 + 3] / 255;
+    for (let p = 0; p < 2; p++) { boxH(al, tmp, w, h, wr); boxV(tmp, al, w, h, wr); }
+    inner = al;
+  }
+  const bd = bg ? bg.data : null;
   for (let i = 0; i < n * 4; i += 4) {
     const al = a[i + 3];
     if (al < 0.5) { d[i + 3] = 0; continue; }
     const k = 255 / al;
+    let R = a[i] * k, G = a[i + 1] * k, B = a[i + 2] * k;
+    if (inner) {
+      const e = Math.max(0, 1 - inner[i + 3]) * 0.75; // 0 在里面，越到边越大
+      R += (bd[i] - R) * e; G += (bd[i + 1] - G) * e; B += (bd[i + 2] - B) * e;
+    }
     // 单色噪点，模拟手机传感器
     const nz = grain ? (Math.random() + Math.random() + Math.random() - 1.5) * grain * 1.4 : 0;
-    d[i] = a[i] * k + nz; d[i + 1] = a[i + 1] * k + nz; d[i + 2] = a[i + 2] * k + nz; d[i + 3] = al;
+    d[i] = R + nz; d[i + 1] = G + nz; d[i + 2] = B + nz; d[i + 3] = al;
   }
 }
 
@@ -535,6 +553,10 @@ export class Composer {
     this.grade = null;
     this.layerKey = "";
     this.layer = null;
+    this.scene = null; // analyseScene 的结果
+    this.cutouts = new Map(); // 物体编号 → 抠出来的照片（用来挡住奶蛙）
+    this.userMask = null; // 用户涂的遮挡
+    this.userCut = null;
     this.opts = { caption: "", showCaption: true, tag: "奶蛙的日常废片", filter: true };
   }
 
@@ -549,6 +571,98 @@ export class Composer {
     this.canvas.width = c.width;
     this.canvas.height = c.height;
     this.an = analyse(c);
+    this.scene = null;
+    this.cutouts.clear();
+    this.userMask = null;
+    this.userCut = null;
+  }
+
+  setScene(scene) {
+    this.scene = scene;
+    this.cutouts.clear();
+  }
+
+  // 把某个物体从照片里抠出来（分割结果放大到照片尺寸，边缘自然变软）
+  cutout(idx) {
+    if (this.cutouts.has(idx)) return this.cutouts.get(idx);
+    const { mask, objects } = this.scene;
+    const o = objects[idx];
+    const W = this.an.W, H = this.an.H;
+    const padX = o.w * 0.08, padY = o.h * 0.08;
+    const x0 = Math.max(0, Math.floor(o.x - padX)), y0 = Math.max(0, Math.floor(o.y - padY));
+    const x1 = Math.min(W, Math.ceil(o.x + o.w + padX)), y1 = Math.min(H, Math.ceil(o.y + o.h + padY));
+    const mx0 = Math.floor(x0 / mask.sx), my0 = Math.floor(y0 / mask.sy);
+    const mx1 = Math.min(mask.w, Math.ceil(x1 / mask.sx)), my1 = Math.min(mask.h, Math.ceil(y1 / mask.sy));
+    const mw = Math.max(1, mx1 - mx0), mh = Math.max(1, my1 - my0);
+    const small = makeCanvas(mw, mh);
+    const sctx = small.getContext("2d");
+    const im = sctx.createImageData(mw, mh);
+    let bin = new Uint8Array(mw * mh);
+    for (let y = 0; y < mh; y++) {
+      for (let x = 0; x < mw; x++) {
+        if (mask.data[(my0 + y) * mask.w + mx0 + x] === o.seg) bin[y * mw + x] = 1;
+      }
+    }
+    // 闭运算：先膨胀再腐蚀，把分割图上的小洞、细缝（比如长椅木条之间）补上，边缘不会碎
+    const morph = (src, r, dilate) => {
+      const out = new Uint8Array(mw * mh);
+      for (let y = 0; y < mh; y++) for (let x = 0; x < mw; x++) {
+        let v = dilate ? 0 : 1;
+        for (let dy = -r; dy <= r && (dilate ? !v : v); dy++) for (let dx = -r; dx <= r; dx++) {
+          const xx = x + dx, yy = y + dy;
+          const s = xx < 0 || yy < 0 || xx >= mw || yy >= mh ? (dilate ? 0 : 1) : src[yy * mw + xx];
+          if (dilate && s) { v = 1; break; }
+          if (!dilate && !s) { v = 0; break; }
+        }
+        out[y * mw + x] = v;
+      }
+      return out;
+    };
+    const r = 2;
+    bin = morph(morph(bin, r, true), r, false);
+    // 家具、车这种实心的东西：每一行从最左填到最右，分割漏掉的大洞也补上
+    const SOLID = ["chair", "sofa", "dining table", "car", "bus", "train", "tv", "boat"];
+    if (SOLID.includes(mask.labels[o.seg])) {
+      for (let y = 0; y < mh; y++) {
+        let a = -1, b = -1;
+        for (let x = 0; x < mw; x++) if (bin[y * mw + x]) { if (a < 0) a = x; b = x; }
+        if (a >= 0) for (let x = a; x <= b; x++) bin[y * mw + x] = 1;
+      }
+    }
+    for (let i = 0; i < mw * mh; i++) if (bin[i]) im.data[i * 4 + 3] = 255;
+    sctx.putImageData(im, 0, 0);
+    const big = makeCanvas(x1 - x0, y1 - y0);
+    const bctx = big.getContext("2d");
+    bctx.imageSmoothingEnabled = true;
+    bctx.imageSmoothingQuality = "high";
+    // 分割图的格子对应的照片区域
+    bctx.drawImage(small, mx0 * mask.sx - x0, my0 * mask.sy - y0, mw * mask.sx, mh * mask.sy);
+    bctx.globalCompositeOperation = "source-in";
+    bctx.drawImage(this.photo, -x0, -y0);
+    const cut = { canvas: big, x: x0, y: y0 };
+    this.cutouts.set(idx, cut);
+    return cut;
+  }
+
+  // 用户涂抹遮挡：brush 画在 userMask 上，之后调用 updateUserCut
+  ensureUserMask() {
+    if (!this.userMask) this.userMask = makeCanvas(this.an.W, this.an.H);
+    return this.userMask;
+  }
+
+  updateUserCut() {
+    if (!this.userMask) { this.userCut = null; return; }
+    const c = makeCanvas(this.an.W, this.an.H);
+    const cctx = c.getContext("2d");
+    cctx.drawImage(this.userMask, 0, 0);
+    cctx.globalCompositeOperation = "source-in";
+    cctx.drawImage(this.photo, 0, 0);
+    this.userCut = c;
+  }
+
+  clearUserMask() {
+    this.userMask = null;
+    this.userCut = null;
   }
 
   roll(forceShot) {
@@ -595,7 +709,18 @@ export class Composer {
     lctx.setTransform(1, 0, 0, 1, 0, 0);
     const img = lctx.getImageData(0, 0, lw, lh);
     const grain = an.noise * 0.9 * (this.opts.filter ? 0.7 : 1);
-    blurAndGrain(img, st.blur * ls, st.motion * ls, grain);
+    // 身后那块照片，缩小再放大当作模糊，用来给边缘染色
+    const tiny = makeCanvas(Math.max(2, lw / 12), Math.max(2, lh / 12));
+    const tctx = tiny.getContext("2d");
+    tctx.imageSmoothingQuality = "high";
+    tctx.drawImage(this.photo, x0, y0, x1 - x0, y1 - y0, 0, 0, tiny.width, tiny.height);
+    const bgc = makeCanvas(lw, lh);
+    const bgctx = bgc.getContext("2d", { willReadFrequently: true });
+    bgctx.imageSmoothingQuality = "high";
+    bgctx.drawImage(tiny, 0, 0, lw, lh);
+    const bg = bgctx.getImageData(0, 0, lw, lh);
+    const wrapR = this.rare && this.rare.ghost ? 0 : Math.max(1.5, w * 0.025) * ls;
+    blurAndGrain(img, st.blur * ls, st.motion * ls, grain, bg, wrapR);
     lctx.putImageData(img, 0, 0);
     return { canvas: c, x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   }
@@ -610,8 +735,9 @@ export class Composer {
     const a = 0.5 * clamp(0.4 + an.lum * 1.2, 0.4, 1);
     const sw = w * 0.85;
     ctx.save();
-    ctx.translate(fx, fy);
-    ctx.scale(1, 0.14);
+    // 影子朝背光的方向拖长一点
+    ctx.translate(fx - an.dir * sw * 0.18, fy);
+    ctx.scale(1 + Math.abs(an.dir) * 0.35, 0.14);
     let g = ctx.createRadialGradient(0, 0, 0, 0, 0, sw / 2);
     g.addColorStop(0, `rgba(0,0,0,${a})`);
     g.addColorStop(0.55, `rgba(0,0,0,${a * 0.45})`);
@@ -630,7 +756,7 @@ export class Composer {
   render() {
     if (!this.photo) return;
     const { ctx, an, st } = this;
-    const key = JSON.stringify([st, this.grade, this.opts.filter]);
+    const key = JSON.stringify([st.sprite, st.cx, st.cy, st.h, st.rot, st.flip, st.blur, st.motion, this.grade, this.opts.filter]);
     if (key !== this.layerKey) {
       this.layer = this.buildLayer();
       this.layerKey = key;
@@ -644,6 +770,27 @@ export class Composer {
       ctx.globalAlpha = this.rare && this.rare.ghost ? 0.55 : 1;
       ctx.drawImage(this.layer.canvas, this.layer.x, this.layer.y, this.layer.w, this.layer.h);
       ctx.globalAlpha = 1;
+    }
+    // 挡在奶蛙前面的东西，原样盖回去
+    if (this.scene && st.occ) {
+      for (const idx of st.occ) {
+        const cut = this.cutout(idx);
+        ctx.drawImage(cut.canvas, cut.x, cut.y);
+      }
+    }
+    if (this.userCut) ctx.drawImage(this.userCut, 0, 0);
+    // 涂抹模式下，把涂过的地方标成半透明黄色
+    if (this.opts.paintPreview && this.userMask) {
+      if (!this.maskTint || this.maskTintSrc !== this.userCut) {
+        this.maskTint = makeCanvas(an.W, an.H);
+        const t = this.maskTint.getContext("2d");
+        t.drawImage(this.userMask, 0, 0);
+        t.globalCompositeOperation = "source-in";
+        t.fillStyle = "rgba(245, 197, 24, 0.45)";
+        t.fillRect(0, 0, an.W, an.H);
+        this.maskTintSrc = this.userCut;
+      }
+      ctx.drawImage(this.maskTint, 0, 0);
     }
     ctx.restore();
     if (this.opts.filter) applyFilter(ctx, an.W, an.H);
