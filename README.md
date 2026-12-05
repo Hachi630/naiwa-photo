@@ -83,6 +83,7 @@ python -m http.server 8137 --bind 127.0.0.1
 - 分割图精度不高（约 640 像素），细的东西（栏杆、头发、椅子腿）挡得不准。
 - 认错东西时会摆歪，点一下照片就能挪。
 - 目前只有站姿图，没有坐、趴、躺的姿势。
+- 网络慢时（比如在国内访问 github.io）模型可能下载很久：最多等 6 秒就先随机放一只奶蛙，模型下完后点「再来一张」就会按照片摆放。
 
 ---
 
@@ -165,3 +166,4 @@ To deploy, put the whole folder on any static host such as GitHub Pages, Cloudfl
 - The segmentation is coarse (about 640px), so thin things (railings, hair, chair legs) don't occlude accurately.
 - Misrecognised objects lead to odd placements; tap the photo to move naiwa.
 - Only standing sprites so far: no sitting, lying or leaning poses.
+- On slow networks (for example github.io from mainland China) the models can take a while: after 6 seconds naiwa is placed at random, and once the models arrive "again" uses the photo.

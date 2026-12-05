@@ -1,7 +1,7 @@
 // 看懂照片：物体识别（EfficientDet-Lite0）+ 语义分割（DeepLab v3）
 // 两个模型和运行库都放在本站，在用户浏览器里跑，不调用外部服务。
 
-import { FilesetResolver, ObjectDetector, ImageSegmenter } from "../vendor/mediapipe/vision_bundle.mjs";
+import { ObjectDetector, ImageSegmenter } from "../vendor/mediapipe/vision_bundle.mjs";
 
 const BASE = new URL("..", import.meta.url).href;
 const INPUT_SIDE = 640; // 送进模型的图最长边
@@ -35,28 +35,85 @@ const DET_OF = {
   bus: "bus", bicycle: "bicycle", motorbike: "motorcycle",
 };
 
+// 要下载的三个大文件（size 是解压后的字节数，用来算进度）
+const FILES = [
+  { url: BASE + "vendor/mediapipe/wasm/vision_wasm_internal.wasm", size: 14936533 },
+  { url: BASE + "models/efficientdet_lite0.tflite", size: 4602795 },
+  { url: BASE + "models/deeplab_v3.tflite", size: 2780176 },
+];
+const TOTAL = FILES.reduce((s, f) => s + f.size, 0);
+
 let loading = null;
+let received = 0;
+const listeners = new Set();
+export let sceneReady = false;
+
+// 下载进度 0..1；返回取消监听的函数
+export function onSceneProgress(cb) {
+  listeners.add(cb);
+  cb(Math.min(1, received / TOTAL));
+  return () => listeners.delete(cb);
+}
+
+function report(n) {
+  received += n;
+  const p = Math.min(1, received / TOTAL);
+  for (const cb of listeners) cb(p);
+}
+
+// 自己下载（能显示进度），而不是让 MediaPipe 自己去拿
+async function download(file) {
+  const res = await fetch(file.url);
+  if (!res.ok) throw new Error(`下载失败 ${res.status}: ${file.url}`);
+  if (!res.body || !res.body.getReader) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    report(buf.length);
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let len = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    len += value.length;
+    report(value.length);
+  }
+  const out = new Uint8Array(len);
+  let o = 0;
+  for (const c of chunks) { out.set(c, o); o += c.length; }
+  return out;
+}
 
 export function loadScene() {
   if (!loading) {
+    received = 0;
     loading = (async () => {
-      const fs = await FilesetResolver.forVisionTasks(BASE + "vendor/mediapipe/wasm");
+      const [wasm, det, seg] = await Promise.all(FILES.map(download));
+      // wasm 用下载好的那份（blob 地址），不会再下载一遍
+      const fs = {
+        wasmLoaderPath: BASE + "vendor/mediapipe/wasm/vision_wasm_internal.js",
+        wasmBinaryPath: URL.createObjectURL(new Blob([wasm], { type: "application/wasm" })),
+      };
       const [detector, segmenter] = await Promise.all([
         ObjectDetector.createFromOptions(fs, {
-          baseOptions: { modelAssetPath: BASE + "models/efficientdet_lite0.tflite", delegate: "CPU" },
+          baseOptions: { modelAssetBuffer: det, delegate: "CPU" },
           scoreThreshold: 0.3,
           maxResults: 15,
           runningMode: "IMAGE",
         }),
         ImageSegmenter.createFromOptions(fs, {
-          baseOptions: { modelAssetPath: BASE + "models/deeplab_v3.tflite", delegate: "CPU" },
+          baseOptions: { modelAssetBuffer: seg, delegate: "CPU" },
           outputCategoryMask: true,
           outputConfidenceMasks: false,
           runningMode: "IMAGE",
         }),
       ]);
+      sceneReady = true;
       return { detector, segmenter, labels: segmenter.getLabels() };
     })();
+    // 失败了允许下次重试
     loading.catch(() => { loading = null; });
   }
   return loading;

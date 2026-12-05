@@ -1,6 +1,6 @@
 import { loadSprites, Composer, nextPose, canChangePose, rollRare } from "./compose.js";
 import { pickCaption } from "./captions.js";
-import { loadScene, analyseScene } from "./scene.js";
+import { loadScene, analyseScene, onSceneProgress, sceneReady } from "./scene.js";
 import {
   buildCandidates, shuffleWeighted, occludersFor, perspectiveResize, canPerspective, resetHorizon, placeAt, visibility,
 } from "./place.js";
@@ -39,6 +39,8 @@ idle(() => loadScene().catch(() => {}));
 
 let candidates = [];
 let queue = [];
+let photoToken = 0; // 每换一张照片 +1，用来丢掉旧照片迟到的识别结果
+const SCENE_WAIT_MS = 6000; // 模型还没下载好时，最多等几秒就先出图
 let mode = "move"; // move：拖动 / 点一下放置；paint：涂遮挡
 
 // ---------- 渲染（合并到下一帧）----------
@@ -119,20 +121,56 @@ async function openFile(file) {
   composer.setPhoto(img);
   setMode("move");
 
-  els.status.textContent = "奶蛙正在看你的照片……";
-  let scene = null;
-  try {
-    scene = await analyseScene(composer.photo);
-  } catch (e) {
+  // 识别模型第一次要下载约 7MB。网络慢（比如在国内访问 github.io）时不能一直等：
+  // 最多等几秒，没好就先随机放一只，模型好了再让"再来一张"变聪明
+  const token = ++photoToken;
+  const scenePromise = analyseScene(composer.photo).catch((e) => {
     console.warn("识别失败，改用随机摆放", e);
+    return null;
+  });
+  let stopProgress = () => {};
+  if (!sceneReady) {
+    stopProgress = onSceneProgress((p) => {
+      if (token !== photoToken) return;
+      els.status.textContent = `奶蛙正在下载识别模型 ${Math.round(p * 100)}%（只有第一次需要）`;
+    });
+  } else {
+    els.status.textContent = "奶蛙正在看你的照片……";
   }
+  const TIMEOUT = {};
+  const first = await Promise.race([
+    scenePromise,
+    new Promise((r) => setTimeout(() => r(TIMEOUT), sceneReady ? 15000 : SCENE_WAIT_MS)),
+  ]);
+  if (token !== photoToken) return; // 期间又换了照片
+  useScene(first === TIMEOUT ? null : first);
+  els.drop.hidden = true;
+  els.result.hidden = false;
+  newRoll();
+
+  if (first !== TIMEOUT) {
+    stopProgress();
+    els.status.textContent = first ? "" : "照片识别没成功，先用随机摆放（可以点一下照片挪奶蛙）";
+    return;
+  }
+  scenePromise.then((scene) => {
+    stopProgress();
+    if (token !== photoToken) return;
+    if (!scene) {
+      els.status.textContent = "识别模型下载失败，先用随机摆放。网络好一点时换张照片会再试";
+      return;
+    }
+    useScene(scene);
+    updateOcc();
+    render();
+    els.status.textContent = "✓ 奶蛙看懂这张照片了，点「再来一张」试试";
+  });
+}
+
+function useScene(scene) {
   composer.setScene(scene);
   candidates = buildCandidates(scene, composer.an, sprites);
   queue = [];
-  els.drop.hidden = true;
-  els.result.hidden = false;
-  els.status.textContent = "";
-  newRoll();
 }
 
 els.file.addEventListener("change", () => {
@@ -153,7 +191,10 @@ document.addEventListener("paste", (e) => {
 });
 
 // ---------- 按钮 ----------
-els.reroll.addEventListener("click", newRoll);
+els.reroll.addEventListener("click", () => {
+  if (els.status.textContent.startsWith("✓")) els.status.textContent = "";
+  newRoll();
+});
 els.nextCaption.addEventListener("click", () => {
   newCaption();
   composer.opts.showCaption = els.capOn.checked = true;
